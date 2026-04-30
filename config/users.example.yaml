@@ -1,0 +1,57 @@
+# 用户配置示例
+
+users:
+  A:
+    name: user_a
+    display_name: 张三（单位用户）
+    account: your_account_a
+    password: ${USER_A_PASSWORD}
+    role: unit_user
+    role_display: 单位用户
+    default_menu: 集中支付全景
+    default_menu_path: 集中支付>>集中支付全景
+    logout_after_action: true
+    cookie_file: config/cookies/user_A.yaml
+
+  B:
+    name: user_b
+    display_name: 李四（单位审核）
+    account: your_account_b
+    password: ${USER_B_PASSWORD}
+    role: unit_reviewer
+    role_display: 单位审核员
+    default_menu: 集中支付凭证审核签章
+    default_menu_path: 集中支付>>集中支付凭证审核签章
+    logout_after_action: true
+    cookie_file: config/cookies/user_B.yaml
+
+  C:
+    name: user_c
+    display_name: 王五（财政审核）
+    account: your_account_c
+    password: ${USER_C_PASSWORD}
+    role: finance_reviewer
+    role_display: 财政审核员
+    default_menu: 财政支付审核
+    default_menu_path: 财政支付>>财政支付审核
+    logout_after_action: true
+    cookie_file: config/cookies/user_C.yaml
+
+default_user_mapping:
+  CREATE: A
+  APPROVE: B
+  REJECT: B
+  CONFIRM: C
+
+user_aliases:
+  A:
+    - 录入人
+    - 单位用户
+    - 申请人
+  B:
+    - 审核人
+    - 单位审核
+    - 审核员
+  C:
+    - 财政审核
+    - 财政

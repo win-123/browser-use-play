@@ -1,0 +1,41 @@
+# 流程配置示例
+
+workflows:
+  payment_workflow:
+    name: 集中支付审批流程
+    code: PAY_FLOW
+    description: 录入 -> 审核 的简化示例
+
+    nodes:
+      - id: create
+        name: 录入提交
+        order: 1
+        role: unit_user
+        user_alias: A
+        actions:
+          - CREATE
+          - SUBMIT
+        next: review
+
+      - id: review
+        name: 审核
+        order: 2
+        role: unit_reviewer
+        user_alias: B
+        actions:
+          - APPROVE
+          - REJECT
+        approve_next: end_success
+        reject_next: create
+
+    end_nodes:
+      end_success:
+        name: 流程成功结束
+        status: 已完成
+
+workflow_aliases:
+  payment_workflow:
+    - 支付流程
+    - 集中支付
+
+default_workflow: payment_workflow

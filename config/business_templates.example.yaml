@@ -1,0 +1,51 @@
+# 业务模板配置示例
+
+business_types:
+  普通转账:
+    code: PTZZ
+    display_name: 普通转账业务
+    description: 示例业务模板
+    detail_code: PAY_VOUCHER_ENTER
+
+    menu:
+      name: 集中支付全景
+      path: 集中支付>>集中支付全景
+
+    select:
+      required: true
+      default_condition:
+        资金性质编码: 111
+
+    entry:
+      button:
+        name: 普通转账
+
+    elements:
+      - name: 收款人账号
+        required: true
+        input_type: text
+        default_value: 6222000012345678
+
+      - name: 金额
+        required: true
+        input_type: number
+        default_value: 100.00
+
+      - name: 摘要
+        required: false
+        input_type: text
+        default_value: AI测试摘要
+
+    actions:
+      save:
+        button_name: 保存
+      submit:
+        button_name: 提交
+        confirm_required: true
+
+    workflow: payment_workflow
+
+business_aliases:
+  普通转账:
+    - 转账
+    - 普通支付
