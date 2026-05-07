@@ -40,6 +40,18 @@ def main():
     )
 
     parser.add_argument(
+        '--natural-case',
+        action='store_true',
+        help='按自然语言测试场景执行'
+    )
+
+    parser.add_argument(
+        '--parse-natural-case',
+        action='store_true',
+        help='仅解析自然语言测试场景，不执行'
+    )
+
+    parser.add_argument(
         '--env',
         default='dev',
         help='指定环境 (dev/test/uat)'
@@ -54,6 +66,50 @@ def main():
     args = parser.parse_args()
 
     config_path = os.path.join(PROJECT_ROOT, 'config')
+
+    if args.parse_natural_case:
+        from tests.payment_transfer_natural_case import parse_payment_transfer_natural_case
+
+        scenario = parse_payment_transfer_natural_case(args.command)
+        print("=== 自然场景解析结果 ===")
+        scenario_payload = scenario.to_dict()
+        records = scenario_payload.pop("records", [])
+        for key, value in scenario_payload.items():
+            print(f"{key}: {value}")
+        print("records:")
+        for index, record in enumerate(records, start=1):
+            print(f"  {index}. amount={record.get('amount')} summary={record.get('summary')} finish_action={record.get('finish_action')}")
+        return
+
+    if args.natural_case:
+        from tests.payment_transfer_natural_case import run_payment_transfer_natural_case_sync
+
+        print(f"执行自然场景: {args.command}")
+        result = run_payment_transfer_natural_case_sync(
+            args.command,
+            config_path=config_path,
+        )
+        print("\n=== 执行结果 ===")
+        print(f"成功: {result['success']}")
+        print(f"截图目录: {result['screenshot_dir']}")
+        print("场景解析:")
+        scenario_payload = dict(result["scenario"])
+        records = scenario_payload.pop("records", [])
+        for key, value in scenario_payload.items():
+            print(f"  {key}: {value}")
+        print("  records:")
+        for index, record in enumerate(records, start=1):
+            print(
+                f"    {index}. amount={record.get('amount')} "
+                f"summary={record.get('summary')} finish_action={record.get('finish_action')}"
+            )
+        print("执行步骤:")
+        for index, step in enumerate(result["results"], start=1):
+            status = "成功" if step.get("ok") else "失败"
+            print(f"  {index}. {status}: {step.get('step')}")
+            if step.get("msg"):
+                print(f"     {step['msg']}")
+        return
 
     if args.parse:
         # 仅解析

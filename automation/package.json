@@ -1,0 +1,12 @@
+{
+  "name": "smart-page-demo",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "test": "playwright test demo.spec.js",
+    "test:unit": "node --test core/*.test.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.54.0"
+  }
+}

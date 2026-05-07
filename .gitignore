@@ -10,6 +10,11 @@ __pycache__/
 
 artifacts/
 tests/
+!tests/
+tests/*
+!tests/test_smart_page.py
+automation/node_modules/
+automation/test-results/
 scripts/
 skills/
 docs/

@@ -11,7 +11,8 @@ import yaml
 from .config_utils import load_yaml_config
 from .form_blueprint import build_form_blueprint
 from .generic_form_engine import GenericFormEngine
-from .matchtemplate_profile import build_matchtemplate_profile, get_field_profile
+from .matchtemplate_profile import build_matchtemplate_profile, get_action_profile, get_field_profile
+from .smart_page import MappingError, SmartPage, SmartPageError
 
 DEFAULT_EDITABLE_REQUIRED_TEXT = "AI测试-默认添加"
 
@@ -39,6 +40,9 @@ class BrowserAgentWrapper:
         self.current_user: Optional[str] = None
         self._page_template: Optional[dict] = None
         self._page_profile: Optional[dict] = None
+        self._current_service_code: Optional[str] = None
+        self._current_detail_code: Optional[str] = None
+        self.smart_page: Optional[SmartPage] = None
         self._connected_over_cdp = False
         self._headless = False
         self._load_dotenv_if_available()
@@ -94,6 +98,7 @@ class BrowserAgentWrapper:
                 else:
                     self.playwright_context = await self.playwright_browser.new_context()
                     self.playwright_page = await self.playwright_context.new_page()
+                self._ensure_smart_page()
                 return
             except Exception as exc:
                 print(f"CDP 连接失败，回退本地 Chromium: {exc}")
@@ -509,15 +514,22 @@ class BrowserAgentWrapper:
             await self.playwright_context.close()
             self.playwright_context = None
             self.playwright_page = None
+        if self.smart_page:
+            self.smart_page.capture.detach()
+            self.smart_page = None
         self.current_user = None
 
     async def close(self):
         """关闭浏览器"""
+        if self.smart_page:
+            self.smart_page.capture.detach()
+            self.smart_page = None
         if self.playwright_browser:
             await self.playwright_browser.close()
             self.playwright_browser = None
         self.playwright_context = None
         self.playwright_page = None
+        self._reset_matchtemplate_context()
         if self.playwright:
             await self.playwright.stop()
             self.playwright = None
@@ -727,14 +739,54 @@ class BrowserAgentWrapper:
                 if pages:
                     self.playwright_context = context
                     self.playwright_page = pages[0]
+                    self._ensure_smart_page()
                     return
 
             self.playwright_context = await self.playwright_browser.new_context()
             self.playwright_page = await self.playwright_context.new_page()
+            self._ensure_smart_page()
             return
 
         self.playwright_context = await self.playwright_browser.new_context(**self._context_kwargs())
         self.playwright_page = await self.playwright_context.new_page()
+        self._ensure_smart_page()
+
+    def _ensure_smart_page(self) -> Optional[SmartPage]:
+        """确保当前 Playwright page 绑定了 SmartPage。"""
+        if self.playwright_page is None:
+            return None
+
+        if self.smart_page is not None and self.smart_page.page is self.playwright_page:
+            return self.smart_page
+
+        if self.smart_page is not None:
+            self.smart_page.capture.detach()
+
+        self.smart_page = SmartPage(self.playwright_page)
+        return self.smart_page
+
+    def _current_smart_page(self) -> Optional[SmartPage]:
+        """获取当前 page 上可用的 SmartPage，兼容测试桩对象。"""
+        smart_page = self.smart_page
+        if smart_page is not None and getattr(smart_page, 'page', self.playwright_page) is self.playwright_page:
+            return smart_page
+        return self._ensure_smart_page()
+
+    async def _try_sync_smart_page(self) -> bool:
+        """尽力同步 SmartPage，不影响历史链路。"""
+        smart_page = self._ensure_smart_page()
+        if smart_page is None:
+            return False
+
+        if not smart_page.capture.get_entries():
+            return False
+
+        try:
+            await smart_page.sync()
+            return True
+        except Exception as exc:
+            print(f"SmartPage sync skipped: {exc}")
+            return False
 
     def _same_login_identity(self, source_user: Optional[str], target_user: Optional[str]) -> bool:
         if not source_user or not target_user:
@@ -852,7 +904,8 @@ class BrowserAgentWrapper:
         first_menu = menu_nodes[0] if menu_nodes else leaf_menu
 
         if await self._is_menu_active(leaf_menu):
-            await self._activate_menu_tab(leaf_menu)
+            await self._ensure_menu_matchtemplate_context(leaf_menu)
+            await self._ensure_menu_page_data_ready(leaf_menu)
             return
 
         # 方案一：悬浮 menu_img → 点击全局导航。
@@ -873,12 +926,15 @@ class BrowserAgentWrapper:
                     menu_panel_already_open=True,
                 )
                 if result:
+                    await self._ensure_menu_matchtemplate_context(leaf_menu)
+                    await self._ensure_menu_page_data_ready(leaf_menu)
                     return
             except Exception:
                 pass
 
             # 菜单面板已确认打开，就不再走搜索，直接用 serviceCode 导航。
             await self._open_menu_by_api(leaf_menu)
+            await self._ensure_menu_page_data_ready(leaf_menu)
             return
 
         try:
@@ -890,6 +946,8 @@ class BrowserAgentWrapper:
         # 方案二：搜索菜单
         try:
             await self._open_menu_by_search(leaf_menu)
+            await self._ensure_menu_matchtemplate_context(leaf_menu)
+            await self._ensure_menu_page_data_ready(leaf_menu)
             return
         except Exception:
             try:
@@ -900,6 +958,14 @@ class BrowserAgentWrapper:
 
         # 方案三：通过 API 获取 serviceCode 直接导航
         await self._open_menu_by_api(leaf_menu)
+        await self._ensure_menu_page_data_ready(leaf_menu)
+
+    async def _ensure_menu_matchtemplate_context(self, menu_name: str) -> None:
+        """菜单页已经打开时，补齐 serviceCode 与 matchingTemplate 上下文。"""
+        service_code = await self._infer_current_service_code(menu_name)
+        await self._activate_menu_tab(menu_name, service_code=service_code)
+        if service_code:
+            await self._load_matchtemplate_for_menu(menu_name, service_code)
 
     async def _ensure_global_menu_open(self, expected_menu_name: Optional[str] = None) -> bool:
         """确保点击 menu_img 后全局菜单面板已展开。"""
@@ -929,7 +995,6 @@ class BrowserAgentWrapper:
             page.locator('input[placeholder="服务名称"]').last,
             page.locator('input[title="服务名称"]').first,
             page.locator('[class*="smallsidebar"]').first,
-            page.locator('[class*="sidebar"]').first,
             page.locator('[class*="menu-panel"]').first,
             page.locator('[class*="menuPanel"]').first,
         ]
@@ -956,7 +1021,6 @@ class BrowserAgentWrapper:
         page = self.playwright_page
         candidates = [
             page.locator('[class*="smallsidebar"]').first,
-            page.locator('[class*="sidebar"]').first,
             page.locator('[class*="menu-panel"]').first,
             page.locator('[class*="menuPanel"]').first,
         ]
@@ -1130,14 +1194,153 @@ class BrowserAgentWrapper:
         await page.wait_for_timeout(2000)
         await self._activate_menu_tab(menu_name, service_code=service_code)
 
-        # 3. 请求页面模板，提取字段映射
+        await self._load_matchtemplate_for_menu(menu_name, service_code)
+
+    async def _ensure_menu_page_data_ready(self, menu_name: str) -> None:
+        """菜单真正打开后，先确保页面已有可选数据。"""
+        page = self.playwright_page
+        try:
+            await self._wait_for_loading_done(max_wait_ms=8000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(800)
+
+        if await self._page_has_selectable_data():
+            return
+
+        clicked = await self._click_menu_primary_query_icon()
+        if clicked:
+            try:
+                await self._wait_for_loading_done(max_wait_ms=8000)
+            except Exception:
+                pass
+            await page.wait_for_timeout(1500)
+            if await self._page_has_selectable_data():
+                return
+
+        screenshot_path = await self._capture_debug_screenshot(f"menu-data-missing-{menu_name}")
+        raise RuntimeError(
+            f"菜单 '{menu_name}' 打开后未检测到可选数据，且未能通过页面查询放大镜加载数据；已截图: {screenshot_path}"
+        )
+
+    async def _page_has_selectable_data(self) -> bool:
+        """判断页面是否已有可供后续步骤选择的数据。"""
+        visible_rows = await self._count_visible_rows(limit=50)
+        if visible_rows > 0:
+            return True
+
+        page = self.playwright_page
+        try:
+            return bool(await page.evaluate(
+                """() => {
+                    const visible = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+                    const textOf = (el) => ((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim());
+                    const candidates = Array.from(document.querySelectorAll(
+                        '.wui-tree li, .ant-tree-treenode, [role="treeitem"], .ztree li'
+                    )).filter(visible);
+                    return candidates.some((node) => textOf(node));
+                }"""
+            ))
+        except Exception:
+            return False
+
+    async def _click_menu_primary_query_icon(self) -> bool:
+        """点击业务页面查询放大镜，触发数据加载。"""
+        page = self.playwright_page
+
+        selector_groups = [
+            [
+                'button:has-text("查询")',
+                '[role="button"]:has-text("查询")',
+                'button:has-text("搜索")',
+                '[role="button"]:has-text("搜索")',
+            ],
+            [
+                'button:has(i[class*="search"])',
+                'button:has(span[class*="search"])',
+                '[role="button"]:has(i[class*="search"])',
+                '[role="button"]:has(span[class*="search"])',
+                'button:has(i[class*="icon-search"])',
+                '[role="button"]:has(i[class*="icon-search"])',
+                'button:has([class*="search"])',
+                '[role="button"]:has([class*="search"])',
+            ],
+        ]
+
+        for selectors in selector_groups:
+            for selector in selectors:
+                try:
+                    locator = page.locator(selector).first
+                    if not await locator.is_visible(timeout=400):
+                        continue
+                    await self._click_locator_with_fallback(locator)
+                    await page.wait_for_timeout(1000)
+                    return True
+                except Exception:
+                    continue
+
+        try:
+            clicked = await page.evaluate(
+                """() => {
+                    const visible = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+                    const textOf = (el) => ((el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim());
+                    const isButtonish = (el) => {
+                        if (!visible(el)) return false;
+                        const tag = (el.tagName || '').toLowerCase();
+                        const role = (el.getAttribute && el.getAttribute('role')) || '';
+                        return tag === 'button' || role === 'button' || !!el.onclick || /button|btn/i.test(el.className || '');
+                    };
+                    const rectOf = (el) => el.getBoundingClientRect();
+                    const refs = Array.from(document.querySelectorAll('button, [role="button"], a, span, div'))
+                        .filter(visible)
+                        .filter((el) => ['重置', '更多'].includes(textOf(el)));
+                    const candidates = Array.from(document.querySelectorAll('button, [role="button"], a, span, div'))
+                        .filter(isButtonish)
+                        .map((el) => ({ el, rect: rectOf(el), text: textOf(el) }))
+                        .filter(({ rect, text }) => rect.width > 20 && rect.height > 20 && rect.width < 80 && rect.height < 80 && text.length <= 4);
+
+                    let best = null;
+                    for (const ref of refs) {
+                        const refRect = rectOf(ref);
+                        for (const candidate of candidates) {
+                            const { rect } = candidate;
+                            const sameRow = Math.abs(rect.top - refRect.top) < 40 || Math.abs(rect.bottom - refRect.bottom) < 40;
+                            const leftOfRef = rect.right <= refRect.left + 24;
+                            if (!sameRow || !leftOfRef) continue;
+                            const score = (refRect.left - rect.right) + Math.abs(refRect.top - rect.top);
+                            if (!best || score < best.score) {
+                                best = { score, el: candidate.el };
+                            }
+                        }
+                    }
+
+                    if (!best || !best.el) return false;
+                    best.el.click();
+                    return true;
+                }"""
+            )
+            if clicked:
+                await page.wait_for_timeout(1000)
+                return True
+        except Exception:
+            pass
+
+        return False
+
+    async def _fetch_matching_template_payload(self, service_code: str, code: str) -> Optional[dict]:
+        """通过当前页面上下文抓取 matchingTemplate 原始 JSON。"""
+        if not service_code or not code:
+            return None
+
+        page = self.playwright_page
+        base_url = self.env_config['base_url'].rstrip('/')
         template_api = f"{base_url}/yondif-ams-be/ytemplate/assign/matchingTemplate?serviceCode={service_code}"
-        template_data = await page.evaluate("""
-            async ([apiUrl, serviceCode]) => {
+
+        return await page.evaluate("""
+            async ([apiUrl, serviceCode, code]) => {
                 try {
                     const xsrfMatch = document.cookie.match(/XSRF-TOKEN=([^;]+)/);
                     const xsrfToken = xsrfMatch ? decodeURIComponent(xsrfMatch[1]) : '';
-                    const code = serviceCode.replace(/global00_-1_/, '');
                     const resp = await fetch(apiUrl, {
                         method: 'POST',
                         headers: {
@@ -1153,73 +1356,157 @@ class BrowserAgentWrapper:
                         }),
                     });
                     if (!resp.ok) return null;
-                    const json = await resp.json();
-                    const uidata = (json.data || {}).uidata || [];
-                    if (!uidata.length) return json;
-                    return json;
-                } catch (e) { return null; }
+                    return await resp.json();
+                } catch (e) {
+                    return null;
+                }
             }
-        """, [template_api, service_code])
+        """, [template_api, service_code, code])
 
-        if template_data:
-            normalized_template = build_matchtemplate_profile(template_data)
-            self._page_template = normalized_template
-            self._page_profile = normalized_template
-            fields = normalized_template.get('formItems', [])
-            buttons = normalized_template.get('buttons', [])
-            dependencies = normalized_template.get('dependencies', [])
-            if fields:
-                print(f"  列表模板加载完成: {len(fields)} 个表单字段, {len(buttons)} 个按钮, {len(dependencies)} 条依赖")
-            else:
-                print("  列表模板加载完成: 未找到表单字段")
+    async def _load_matchtemplate_profile(
+        self,
+        *,
+        service_code: str,
+        code: str,
+        slot: str,
+        announce_name: str,
+    ) -> Optional[dict]:
+        """抓取并归一化某个 code 对应的模板画像。"""
+        payload = await self._fetch_matching_template_payload(service_code, code)
+        if not payload:
+            print(f"  {announce_name}模板加载失败: code={code}")
+            return None
+
+        smart_page = self._ensure_smart_page()
+        if smart_page is not None:
+            smart_page.ingest_payload(
+                payload,
+                source=f"matchingTemplate:{announce_name}",
+                url=f"matchingTemplate://{service_code}/{code}",
+            )
+
+        profile = build_matchtemplate_profile(payload)
+        profile['__service_code__'] = service_code
+        profile['__code__'] = code
+
+        fields = profile.get('formItems', [])
+        buttons = profile.get('buttons', [])
+        dependencies = profile.get('dependencies', [])
+
+        if slot == 'root':
+            self._page_template = profile
+            self._page_profile = profile
         else:
+            if self._page_template is None:
+                self._page_template = {}
+            self._page_template[slot] = profile
+            if self._page_profile is None:
+                self._page_profile = self._page_template
+            self._page_profile[slot] = profile
+
+        dynamic_forms = (self._page_template or {}).setdefault('dynamicForms', {})
+        dynamic_forms[code] = profile
+        if self._page_profile is not None:
+            self._page_profile.setdefault('dynamicForms', {})[code] = profile
+
+        if fields:
+            print(f"  {announce_name}模板加载完成: {len(fields)} 个字段, {len(buttons)} 个按钮, {len(dependencies)} 条依赖 (code={code})")
+        else:
+            print(f"  {announce_name}模板加载完成: 未找到表单字段 (code={code})")
+        return profile
+
+    async def _load_matchtemplate_for_menu(self, menu_name: str, service_code: str) -> None:
+        """菜单进入后加载列表模板，并预加载详情模板。"""
+        self._reset_matchtemplate_context()
+        self._current_service_code = service_code
+        self._current_detail_code = self._resolve_detail_code(menu_name)
+
+        root_code = service_code.replace('global00_-1_', '')
+        root_profile = await self._load_matchtemplate_profile(
+            service_code=service_code,
+            code=root_code,
+            slot='root',
+            announce_name='列表',
+        )
+        if root_profile is None:
             self._page_template = None
             self._page_profile = None
-            print("  列表模板加载失败")
+            return
 
-        # 4. 请求详情表单模板（用于新增弹窗的字段定位）
-        detail_code = self._resolve_detail_code(menu_name)
-        if detail_code:
-            detail_data = await page.evaluate("""
-                async ([apiUrl, serviceCode, detailCode]) => {
-                    try {
-                        const xsrfMatch = document.cookie.match(/XSRF-TOKEN=([^;]+)/);
-                        const xsrfToken = xsrfMatch ? decodeURIComponent(xsrfMatch[1]) : '';
-                        const resp = await fetch(apiUrl, {
-                            method: 'POST',
-                            headers: {
-                                'Accept': 'application/json, text/plain, */*',
-                                'Content-Type': 'application/json;charset=UTF-8',
-                                'X-XSRF-TOKEN': xsrfToken,
-                                'X-Requested-With': 'XMLHttpRequest',
-                                'isYdf': 'YDF',
-                            },
-                            credentials: 'include',
-                            body: JSON.stringify({
-                                serviceCode, code: detailCode,
-                                transtypeCode: '', businessStep: '', type: 'pc'
-                            }),
-                        });
-                        if (!resp.ok) return null;
-                        const json = await resp.json();
-                        const uidata = (json.data || {}).uidata || [];
-                        if (!uidata.length) return json;
-                        return json;
-                    } catch (e) { return null; }
+        if self._current_detail_code:
+            await self._load_matchtemplate_profile(
+                service_code=service_code,
+                code=self._current_detail_code,
+                slot='detailForm',
+                announce_name='详情',
+            )
+        await self._try_sync_smart_page()
+
+    async def _discover_visible_page_codes(self) -> list[str]:
+        """从可见 iframe / modal 中提取可能的新页面 code。"""
+        page = self.playwright_page
+        raw_codes = await page.evaluate(
+            """() => {
+                const visible = (el) => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+                const codes = new Set();
+                const selectors = ['iframe', '.yy-modal-holder', '[id]', '[fieldid]'];
+                for (const selector of selectors) {
+                    for (const node of document.querySelectorAll(selector)) {
+                        if (!visible(node)) continue;
+                        const values = [
+                            node.getAttribute && node.getAttribute('id'),
+                            node.getAttribute && node.getAttribute('fieldid'),
+                            node.getAttribute && node.getAttribute('name'),
+                            node.getAttribute && node.getAttribute('src'),
+                        ];
+                        for (const value of values) {
+                            const text = String(value || '');
+                            const codeMatch = text.match(/([0-9A-Za-z]+_-1_[0-9A-Za-z_]+)/);
+                            if (codeMatch) codes.add(codeMatch[1]);
+                            const svcMatch = text.match(/service\/([0-9A-Za-z_-]+)/);
+                            if (svcMatch) codes.add(svcMatch[1]);
+                        }
+                    }
                 }
-            """, [template_api, service_code, detail_code])
+                return Array.from(codes);
+            }"""
+        )
+        return list(dict.fromkeys(raw_codes or []))
 
-            if detail_data:
-                detail_profile = build_matchtemplate_profile(detail_data)
-                self._page_template['detailForm'] = detail_profile
-                if self._page_profile is not None:
-                    self._page_profile['detailForm'] = detail_profile
-                detail_fields = detail_profile.get('formItems', [])
-                detail_buttons = detail_profile.get('buttons', [])
-                detail_dependencies = detail_profile.get('dependencies', [])
-                print(f"  详情模板加载完成: {len(detail_fields)} 个字段, {len(detail_buttons)} 个按钮, {len(detail_dependencies)} 条依赖")
-            else:
-                print("  详情模板加载失败")
+    async def _refresh_matchtemplate_for_current_page(self) -> None:
+        """每次新页面/新弹窗出现时，默认尝试刷新 matchingTemplate。"""
+        service_code = self._current_service_code
+        if not service_code:
+            return
+
+        candidates: list[tuple[str, str, str]] = []
+        if self._current_detail_code:
+            candidates.append((self._current_detail_code, 'detailForm', '详情'))
+
+        for code in await self._discover_visible_page_codes():
+            slot = 'detailForm' if code == self._current_detail_code else 'activeForm'
+            announce = '详情' if code == self._current_detail_code else '动态'
+            candidates.append((code, slot, announce))
+
+        seen: set[str] = set()
+        for code, slot, announce in candidates:
+            normalized = str(code or '').strip()
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            await self._load_matchtemplate_profile(
+                service_code=service_code,
+                code=normalized,
+                slot=slot,
+                announce_name=announce,
+            )
+
+    def _reset_matchtemplate_context(self) -> None:
+        """清理旧页面残留的模板画像和动态缓存。"""
+        self._page_template = None
+        self._page_profile = None
+        self._current_service_code = None
+        self._current_detail_code = None
 
     def _resolve_detail_code(self, menu_name: str) -> Optional[str]:
         """从业务模板配置中获取 detail_code。"""
@@ -1235,17 +1522,82 @@ class BrowserAgentWrapper:
             return None
 
         if detail:
+            active_form = (self._page_template.get('activeForm') or {})
+            if active_form:
+                return active_form
             detail_form = (self._page_template.get('detailForm') or {})
             return detail_form or self._page_template
 
+        active_form = (self._page_template.get('activeForm') or {})
+        if active_form:
+            return active_form
         return self._page_template
+
+    def _iter_page_profiles(self, detail: bool = False) -> list[dict]:
+        """枚举当前可用于字段/动作匹配的画像候选。"""
+        if not self._page_template:
+            return []
+
+        candidates: list[dict] = []
+        seen: set[int] = set()
+
+        def push(profile: Optional[dict]) -> None:
+            if not isinstance(profile, dict) or not profile:
+                return
+            marker = id(profile)
+            if marker in seen:
+                return
+            seen.add(marker)
+            candidates.append(profile)
+
+        if detail:
+            push(self._page_template.get('activeForm'))
+            push(self._page_template.get('detailForm'))
+            dynamic_forms = self._page_template.get('dynamicForms') or {}
+            for profile in dynamic_forms.values():
+                push(profile)
+            push(self._page_template)
+            return candidates
+
+        push(self._page_template.get('activeForm'))
+        push(self._page_template)
+        dynamic_forms = self._page_template.get('dynamicForms') or {}
+        for profile in dynamic_forms.values():
+            push(profile)
+        return candidates
+
+    def _require_matchtemplate_profile(
+        self,
+        *,
+        detail: bool = False,
+        business_type: Optional[str] = None,
+    ) -> dict:
+        """模板驱动主链路必须先拿到 matchingTemplate 画像，避免退回无模板探索。"""
+        profile = self._get_page_profile(detail=detail)
+        if profile:
+            return profile
+
+        scope = '详情页' if detail else '当前页面'
+        business_label = business_type or '当前业务'
+        raise RuntimeError(
+            f"{business_label} 未加载到 {scope} 的 matchingTemplate 画像，已停止执行以避免无模板盲猜。"
+        )
 
     def _get_field_profile(self, aliases: list[str], detail: bool = False) -> Optional[dict]:
         """按多个别名匹配字段画像。"""
-        page_profile = self._get_page_profile(detail=detail)
-        if not page_profile:
-            return None
-        return get_field_profile(page_profile, *aliases)
+        for page_profile in self._iter_page_profiles(detail=detail):
+            profile = get_field_profile(page_profile, *aliases)
+            if profile:
+                return profile
+        return None
+
+    def _get_action_profile(self, aliases: list[str], detail: bool = False) -> Optional[dict]:
+        """按多个候选文案/编码匹配动作画像。"""
+        for page_profile in self._iter_page_profiles(detail=detail):
+            profile = get_action_profile(page_profile, *aliases)
+            if profile:
+                return profile
+        return None
 
     def _is_profile_derived_or_locked(self, aliases: list[str], detail: bool = False) -> bool:
         """字段是否由其他字段回填或已锁定。"""
@@ -1371,6 +1723,41 @@ class BrowserAgentWrapper:
                 return True
 
         return False
+
+    async def _infer_current_service_code(self, menu_name: str) -> Optional[str]:
+        """从当前 URL 或已激活的菜单 tab 推断 serviceCode。"""
+        page = self.playwright_page
+        current_url = page.url or ''
+        url_match = re.search(r'#/service/([0-9A-Za-z_-]+)', current_url)
+        if url_match:
+            return url_match.group(1)
+
+        tabs = page.locator('[fieldid$="-tabs-area"]')
+        try:
+            count = await tabs.count()
+        except Exception:
+            count = 0
+
+        for index in range(count):
+            tab = tabs.nth(index)
+            try:
+                if not await tab.is_visible(timeout=300):
+                    continue
+                text = (await tab.inner_text()).strip()
+                fieldid = await tab.get_attribute('fieldid') or ''
+                class_name = await tab.get_attribute('class') or ''
+            except Exception:
+                continue
+
+            is_active = 'active' in class_name.lower() or 'selected' in class_name.lower()
+            if not is_active or not self._menu_names_match(menu_name, text):
+                continue
+
+            fieldid_match = re.match(r'([0-9A-Za-z_-]+)-tabs-area$', fieldid)
+            if fieldid_match:
+                return fieldid_match.group(1)
+
+        return None
 
     def _get_business_menu_target(self, template: dict) -> str:
         menu_config = template.get('menu', {})
@@ -1656,6 +2043,7 @@ class BrowserAgentWrapper:
         await self._dismiss_transient_ui()
         await self._open_entry_for_template(template)
         modal = await self._wait_for_active_modal()
+        self._require_matchtemplate_profile(detail=True, business_type=business_type)
 
         blueprint = build_form_blueprint(
             business_type,
@@ -1696,6 +2084,7 @@ class BrowserAgentWrapper:
 
         await self._select_secondary_parent_project(template)
         modal = await self._wait_for_active_modal()
+        self._require_matchtemplate_profile(detail=True, business_type='二级项目(财政)')
 
         merged_elements = self._build_secondary_project_defaults(template, elements)
         blueprint = build_form_blueprint(
@@ -2357,24 +2746,100 @@ class BrowserAgentWrapper:
             page.locator('button:has-text("新增")'),
         ]
 
-        clicked_add = False
-        for _ in range(20):
-            for candidate in add_candidates:
-                btn = await self._first_visible_locator(candidate)
-                if btn is None:
-                    continue
+        async def modal_opened() -> bool:
+            general_transfer = page.locator('#generalTransfer:visible').last
+            try:
+                if await general_transfer.is_visible(timeout=800):
+                    return True
+            except Exception:
+                pass
+
+            holders = page.locator('.yy-modal-holder:visible')
+            try:
+                return await holders.count() > 0
+            except Exception:
+                return False
+
+        async def click_entry_from_menu() -> bool:
+            dropdown_selectors = [
+                '.wui-dropdown-menu:visible',
+                '.ant-dropdown-menu:visible',
+                '.wui-select-dropdown:not(.wui-select-dropdown-hidden)',
+                '[role="menu"]:visible',
+            ]
+            item_selector = '.wui-dropdown-menu-item:visible, .ant-dropdown-menu-item:visible, [role="menuitem"]:visible, li:visible'
+
+            any_dropdown_visible = False
+
+            for selector in dropdown_selectors:
+                dropdown = page.locator(selector).last
                 try:
-                    await self._click_locator_with_fallback(btn)
-                    await page.wait_for_timeout(1500)
-                    clicked_add = True
-                    break
+                    if not await dropdown.is_visible(timeout=1200):
+                        continue
                 except Exception:
                     continue
-            if clicked_add:
-                break
-            await page.wait_for_timeout(500)
+                any_dropdown_visible = True
 
-        if not clicked_add:
+                try:
+                    await page.get_by_role("menuitem", name=entry_name).click(timeout=3000)
+                    await page.wait_for_timeout(2500)
+                    return True
+                except Exception:
+                    pass
+
+                items = dropdown.locator(item_selector)
+                try:
+                    count = await items.count()
+                except Exception:
+                    count = 0
+                for i in range(count):
+                    item = items.nth(i)
+                    try:
+                        text = ' '.join((await item.text_content() or '').split())
+                    except Exception:
+                        continue
+                    if entry_name not in text:
+                        continue
+                    try:
+                        await self._click_locator_with_fallback(item)
+                        await page.wait_for_timeout(2000)
+                        return True
+                    except Exception:
+                        continue
+
+            if any_dropdown_visible:
+                exact_target = page.get_by_text(entry_name, exact=True)
+                try:
+                    await exact_target.last.click(timeout=3000)
+                    await page.wait_for_timeout(2500)
+                    return True
+                except Exception:
+                    pass
+
+            entry_target = await self._first_visible_locator(page.get_by_role("menuitem", name=entry_name))
+            if entry_target is None:
+                return False
+            try:
+                await self._click_locator_with_fallback(entry_target)
+                await page.wait_for_timeout(2000)
+                return True
+            except Exception:
+                return False
+
+        async def click_add_button() -> bool:
+            for _ in range(20):
+                for candidate in add_candidates:
+                    btn = await self._first_visible_locator(candidate)
+                    if btn is None:
+                        continue
+                    try:
+                        await self._click_locator_with_fallback(btn)
+                        await page.wait_for_timeout(1500)
+                        return True
+                    except Exception:
+                        continue
+                await page.wait_for_timeout(500)
+
             fallback_add_candidates = [
                 page.locator('button[fieldid="xz"]').first,
                 page.locator('[fieldid="xz"]').first,
@@ -2392,40 +2857,31 @@ class BrowserAgentWrapper:
                         }"""
                     )
                     await page.wait_for_timeout(1500)
-                    clicked_add = True
-                    break
+                    return True
                 except Exception:
                     continue
 
-        if not clicked_add:
-            raise RuntimeError('未找到新增按钮')
+            return False
 
-        dropdown = page.locator('.wui-dropdown-menu:visible').last
-        entry_clicked = False
-        if await dropdown.is_visible(timeout=3000):
-            items = dropdown.locator('.wui-dropdown-menu-item:visible')
-            count = await items.count()
-            for i in range(count):
-                item = items.nth(i)
-                try:
-                    text = (await item.text_content() or '').strip()
-                    if entry_name in text:
-                        await self._click_locator_with_fallback(item)
-                        await page.wait_for_timeout(2000)
-                        entry_clicked = True
-                        break
-                except Exception:
-                    continue
-            if entry_clicked:
+        for attempt in range(2):
+            clicked_add = await click_add_button()
+            if not clicked_add:
+                break
+            if await modal_opened():
                 return True
+            if await click_entry_from_menu():
+                return True
+            if await modal_opened():
+                return True
+            try:
+                await page.keyboard.press('Escape')
+                await page.wait_for_timeout(500)
+            except Exception:
+                pass
+            if attempt == 0:
+                await self._dismiss_transient_ui()
 
-        entry_target = await self._first_visible_locator(page.get_by_role("menuitem", name=entry_name))
-        if entry_target is not None:
-            await self._click_locator_with_fallback(entry_target)
-            await page.wait_for_timeout(2000)
-            return True
-
-        return False
+        raise RuntimeError('未找到普通转账入口')
 
     async def _open_entry_for_template(self, template: dict) -> bool:
         """按模板配置打开录入入口。"""
@@ -2436,6 +2892,7 @@ class BrowserAgentWrapper:
             raise RuntimeError('缺少业务入口按钮配置')
 
         page = self.playwright_page
+        holders_before = await self._count_visible_modal_holders()
 
         direct_locators = [
             page.get_by_role("button", name=entry_name),
@@ -2452,21 +2909,87 @@ class BrowserAgentWrapper:
             try:
                 await self._click_locator_with_fallback(target)
                 await page.wait_for_timeout(2500)
-                modal = page.locator('#generalTransfer:visible, .yy-modal-holder:visible').first
-                if await modal.is_visible(timeout=2500):
+                general_transfer = page.locator('#generalTransfer:visible').last
+                if await general_transfer.is_visible(timeout=800):
                     return True
+                holders_after = await self._count_visible_modal_holders()
+                if holders_after > holders_before:
+                    modal = page.locator('.yy-modal-holder:visible').last
+                    if await modal.is_visible(timeout=1200):
+                        return True
             except Exception:
                 continue
 
         return await self._open_dropdown_entry(entry_name)
 
-    async def _wait_for_active_modal(self):
-        modal = self.playwright_page.locator('#generalTransfer:visible, .yy-modal-holder:visible').first
-        await modal.wait_for(state='visible', timeout=10000)
+    async def _count_visible_modal_holders(self) -> int:
+        holders = self.playwright_page.locator('.yy-modal-holder:visible')
+        try:
+            return await holders.count()
+        except Exception:
+            return 0
+
+    async def _wait_for_active_modal(
+        self,
+        *,
+        allow_page_form: bool = False,
+        required_field_aliases: Optional[list[str]] = None,
+    ):
+        page = self.playwright_page
+        await page.wait_for_timeout(1500)
+
+        if allow_page_form and required_field_aliases:
+            page_field = await self._find_visible_input(page, required_field_aliases)
+            if page_field is not None:
+                try:
+                    await self._refresh_matchtemplate_for_current_page()
+                except Exception:
+                    pass
+                await self._try_sync_smart_page()
+                return page
+
+        modal = None
+        selectors = [
+            '#generalTransfer:visible',
+            '.yy-modal-holder:visible',
+            '.wui-modal-content:visible',
+            '.ant-modal-content:visible',
+            '.wui-modal:visible',
+            '.ant-modal:visible',
+            "[role='dialog']:visible",
+            '.modal-content:visible',
+            '.modal:visible',
+            '.wui-dialog:visible',
+            '.ant-dialog:visible',
+        ]
+        for selector in selectors:
+            candidate = page.locator(selector).last
+            try:
+                await candidate.wait_for(state='visible', timeout=2000 if selector != '.yy-modal-holder:visible' else 4000)
+                if selector != '#generalTransfer:visible':
+                    box = await candidate.bounding_box()
+                    if box and box['width'] < 100 and box['height'] < 100:
+                        continue
+                modal = candidate
+                break
+            except Exception:
+                continue
+        if modal is None:
+            modal = page.locator('.yy-modal-holder:visible').last
+            await modal.wait_for(state='visible', timeout=10000)
+        try:
+            await self._refresh_matchtemplate_for_current_page()
+        except Exception:
+            pass
+        await self._try_sync_smart_page()
         return modal
 
     async def _find_visible_input(self, container, aliases: list[str]):
         selectors = []
+        field_profile = self._get_field_profile(aliases, detail=True)
+        if field_profile:
+            selectors.extend((field_profile.get('locatorPlan') or {}).get('valueSelectors', []))
+
         for alias in aliases:
             selectors.extend([
                 f'input[fieldid="{alias}"]',
@@ -2476,7 +2999,11 @@ class BrowserAgentWrapper:
                 f'[fieldid="{alias}"] textarea',
             ])
 
+        seen: set[str] = set()
         for selector in selectors:
+            if not selector or selector in seen:
+                continue
+            seen.add(selector)
             locator = container.locator(selector).first
             try:
                 if await locator.is_visible(timeout=500):
@@ -2488,6 +3015,10 @@ class BrowserAgentWrapper:
     async def _fill_field_value(self, container, aliases: list[str], value: str, required: bool = True) -> bool:
         if value is None or value == '':
             return not required
+
+        semantic_result = await self._semantic_fill_field_value(aliases, str(value))
+        if semantic_result is not None:
+            return semantic_result
 
         field = await self._find_visible_input(container, aliases)
         if field is None:
@@ -2558,6 +3089,10 @@ class BrowserAgentWrapper:
         """为可搜索下拉/可自定义输入的字段直接写入文本值。"""
         if value is None or value == '':
             return not required
+
+        semantic_result = await self._semantic_fill_field_value(aliases, str(value))
+        if semantic_result is not None:
+            return semantic_result
 
         field = await self._find_visible_input(container, aliases)
         if field is None:
@@ -2650,6 +3185,10 @@ class BrowserAgentWrapper:
             return False
 
         base_fieldid = self._resolve_base_fieldid(aliases)
+        field_profile = self._get_field_profile(aliases, detail=True)
+        operation_profile = (field_profile or {}).get('operationProfile') or {}
+        open_mode = str(operation_profile.get('openMode', '') or '').strip()
+        strict_popup_mode = open_mode == 'trigger_first'
         previous_value = ''
         if base_fieldid:
             try:
@@ -2664,23 +3203,46 @@ class BrowserAgentWrapper:
         except Exception:
             pass
 
-        try:
-            await input_el.click(force=True, timeout=3000)
-        except Exception:
+        popup_modal = None
+        popup_visible = False
+
+        if base_fieldid:
+            popup_modal = await self._open_popup_via_field_trigger(container, aliases, base_fieldid)
+            if popup_modal is not None:
+                popup_visible = True
+
+        if not popup_visible and open_mode == 'trigger_first':
+            return False
+
+        if not popup_visible:
             try:
-                await input_el.evaluate('el => el.click()')
+                await input_el.click(force=True, timeout=3000)
             except Exception:
-                return False
+                try:
+                    await input_el.evaluate('el => el.click()')
+                except Exception:
+                    return False
 
-        await self.playwright_page.wait_for_timeout(1500)
+            await self.playwright_page.wait_for_timeout(1500)
 
-        popup_modal = self.playwright_page.locator('.yy-modal-holder:visible').last
-        try:
-            popup_visible = await popup_modal.is_visible(timeout=1500)
-        except Exception:
-            popup_visible = False
+            popup_modal = self.playwright_page.locator('.yy-modal-holder:visible').last
+            try:
+                popup_visible = await popup_modal.is_visible(timeout=1500)
+            except Exception:
+                popup_visible = False
 
         if popup_visible:
+            await self._trigger_popup_result_load(popup_modal)
+            iframe_selected = await self._select_popup_iframe_row(
+                popup_modal,
+                base_fieldid=base_fieldid,
+                previous_value=previous_value,
+                value=value,
+                fallback_first=fallback_first,
+            )
+            if iframe_selected:
+                return True
+
             row = await self._find_popup_option(popup_modal, value, fallback_first=fallback_first)
             if row is not None:
                 await self._click_locator_with_fallback(row)
@@ -2689,9 +3251,13 @@ class BrowserAgentWrapper:
                     popup_modal,
                     base_fieldid=base_fieldid,
                     previous_value=previous_value,
+                    strict=strict_popup_mode,
                 )
                 if not committed:
                     return False
+
+            elif strict_popup_mode:
+                return False
 
         dropdown = self.playwright_page.locator('.wui-select-dropdown:not(.wui-select-dropdown-hidden)').last
         try:
@@ -2724,12 +3290,191 @@ class BrowserAgentWrapper:
 
         return (not value) or (value in selected) or (fallback_first and bool(selected))
 
+    async def _open_popup_via_field_trigger(self, container, aliases: list[str], base_fieldid: str):
+        """优先点击字段右侧按钮/图标打开参照弹窗。"""
+        page = self.playwright_page
+        holders_before = page.locator('.yy-modal-holder:visible')
+        try:
+            count_before = await holders_before.count()
+        except Exception:
+            count_before = 0
+
+        expanded_aliases = self._expand_field_aliases(aliases)
+        candidates = [base_fieldid] + expanded_aliases
+        seen: set[str] = set()
+        trigger_selectors: list[str] = []
+        field_profile = self._get_field_profile(aliases, detail=True)
+        if field_profile:
+            trigger_selectors.extend((field_profile.get('locatorPlan') or {}).get('triggerSelectors', []))
+        for candidate in candidates:
+            name = str(candidate or '').strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            trigger_selectors.extend([
+                f'i[fieldid="{name}_btn_icon"]',
+                f'[fieldid="{name}_btn_icon"]',
+                f'[fieldid="{name}_btn"]',
+            ])
+
+        emitted: set[str] = set()
+        for selector in trigger_selectors:
+            if not selector or selector in emitted:
+                continue
+            emitted.add(selector)
+            trigger = container.locator(selector).first
+            try:
+                if not await trigger.is_visible(timeout=400):
+                    continue
+                await self._click_locator_with_fallback(trigger)
+                await page.wait_for_timeout(1500)
+                holders_after = page.locator('.yy-modal-holder:visible')
+                count_after = await holders_after.count()
+                if count_after > count_before:
+                    popup = holders_after.last
+                    if await popup.is_visible(timeout=1000):
+                        try:
+                            await self._refresh_matchtemplate_for_current_page()
+                        except Exception:
+                            pass
+                        return popup
+            except Exception:
+                continue
+
+        return None
+
+    async def _trigger_popup_result_load(self, popup) -> None:
+        """弹窗打开后主动触发一次查询/回车，加载可选结果。"""
+        page = self.playwright_page
+        await self._wait_for_loading_done()
+        await page.wait_for_timeout(500)
+
+        button_selectors = [
+            'button:has-text("查询")',
+            '[role="button"]:has-text("查询")',
+            'button:has-text("搜索")',
+            '[role="button"]:has-text("搜索")',
+        ]
+        for selector in button_selectors:
+            try:
+                button = popup.locator(selector).first
+                if not await button.is_visible(timeout=300):
+                    continue
+                await self._click_locator_with_fallback(button)
+                await page.wait_for_timeout(1200)
+                await self._wait_for_loading_done()
+                return
+            except Exception:
+                continue
+
+        search_inputs = popup.locator('input[type="text"]:visible, input[type="search"]:visible')
+        try:
+            count = await search_inputs.count()
+        except Exception:
+            count = 0
+        for index in range(min(count, 3)):
+            search_input = search_inputs.nth(index)
+            try:
+                box = await search_input.bounding_box()
+                if not box or box['width'] < 50:
+                    continue
+                await search_input.click(force=True, timeout=1000)
+                await page.wait_for_timeout(300)
+                await page.keyboard.press('Enter')
+                await page.wait_for_timeout(1200)
+                await self._wait_for_loading_done()
+                return
+            except Exception:
+                continue
+
+    async def _select_popup_iframe_row(
+        self,
+        popup,
+        *,
+        base_fieldid: str,
+        previous_value: str,
+        value: Optional[str] = None,
+        fallback_first: bool = False,
+    ) -> bool:
+        """处理 iframe 参照弹窗。"""
+        page = self.playwright_page
+        iframe = popup.locator('iframe').first
+        try:
+            if not await iframe.is_visible(timeout=500):
+                return False
+        except Exception:
+            return False
+
+        handle = await iframe.element_handle()
+        frame = await handle.content_frame() if handle else None
+        if frame is None:
+            return False
+
+        await page.wait_for_timeout(1200)
+
+        try:
+            search_inputs = frame.locator('input[type="text"]:visible, input[type="search"]:visible')
+            count = await search_inputs.count()
+        except Exception:
+            count = 0
+        for index in range(min(count, 3)):
+            search_input = search_inputs.nth(index)
+            try:
+                await search_input.click(force=True, timeout=1000)
+                await page.wait_for_timeout(200)
+                await page.keyboard.press('Enter')
+                await page.wait_for_timeout(1200)
+                break
+            except Exception:
+                continue
+
+        rows = frame.locator('tbody tr, .wui-table-tbody tr, tr.u-table-row')
+        try:
+            row_count = await rows.count()
+        except Exception:
+            row_count = 0
+        if row_count == 0:
+            return False
+
+        target_row = None
+        first_visible = None
+        for index in range(row_count):
+            row = rows.nth(index)
+            try:
+                if not await row.is_visible(timeout=200):
+                    continue
+                text = (await row.text_content() or '').strip()
+            except Exception:
+                continue
+            if not text:
+                continue
+            if first_visible is None:
+                first_visible = row
+            if value and value in text:
+                target_row = row
+                break
+
+        if target_row is None:
+            if not fallback_first or first_visible is None:
+                return False
+            target_row = first_visible
+
+        await self._click_locator_with_fallback(target_row)
+        await page.wait_for_timeout(800)
+        committed = await self._finalize_popup_selection(
+            popup,
+            base_fieldid=base_fieldid,
+            previous_value=previous_value,
+        )
+        return committed
+
     async def _finalize_popup_selection(
         self,
         popup,
         *,
         base_fieldid: str = '',
         previous_value: str = '',
+        strict: bool = False,
     ) -> bool:
         """确认参照弹窗的选择已真正提交到主表单。"""
         page = self.playwright_page
@@ -2752,18 +3497,63 @@ class BrowserAgentWrapper:
             except Exception:
                 return False
 
+        async def click_popup_confirm() -> bool:
+            candidates = [
+                popup.locator('button:has-text("确定")'),
+                popup.locator('button:has-text("确认")'),
+                popup.locator('[role="button"]:has-text("确定")'),
+                popup.locator('[role="button"]:has-text("确认")'),
+                popup.locator('.wui-modal-footer button'),
+                popup.locator('.ant-modal-footer button'),
+                popup.locator('.yy-modal-footer button'),
+            ]
+            if hasattr(popup, 'get_by_role'):
+                candidates.extend([
+                    popup.get_by_role('button', name='确定'),
+                    popup.get_by_role('button', name='确认'),
+                ])
+
+            for locator in candidates:
+                btn = await self._last_visible_locator(locator)
+                if btn is None:
+                    continue
+                try:
+                    text = ' '.join((await btn.inner_text() or '').split())
+                except Exception:
+                    text = ''
+                if text and text not in {'确定', '确认'} and '确定' not in text and '确认' not in text:
+                    continue
+                try:
+                    await self._click_locator_with_fallback(btn)
+                    await page.wait_for_timeout(600)
+                    return True
+                except Exception:
+                    continue
+            return False
+
+        if await popup_hidden():
+            return (await field_ready()) or not base_fieldid
+
+        clicked_confirm = await click_popup_confirm()
+        if not clicked_confirm and not strict:
+            await self._confirm_if_needed(scope=popup)
+            await page.wait_for_timeout(600)
+
+        if await popup_hidden():
+            return (await field_ready()) or not base_fieldid
+
+        if strict:
+            return False
+
         for _ in range(2):
-            if await popup_hidden():
-                return (await field_ready()) or not base_fieldid
+            if await field_ready():
+                break
 
             await self._confirm_if_needed(scope=popup)
             await page.wait_for_timeout(600)
 
             if await popup_hidden():
                 return (await field_ready()) or not base_fieldid
-
-            if await field_ready():
-                break
 
         if await field_ready():
             close_button = await self._first_visible_locator(
@@ -2833,6 +3623,10 @@ class BrowserAgentWrapper:
         await self.playwright_page.wait_for_timeout(1200)
         popup = self.playwright_page.locator('.yy-modal-holder:visible').last
         await popup.wait_for(state='visible', timeout=5000)
+        try:
+            await self._refresh_matchtemplate_for_current_page()
+        except Exception:
+            pass
         return popup
 
     async def _get_field_input_value(self, base_fieldid: str) -> str:
@@ -3225,6 +4019,10 @@ class BrowserAgentWrapper:
                 continue
 
     async def _switch_step_bar(self, target: str) -> bool:
+        semantic_result = await self._semantic_switch_step_or_tab(target)
+        if semantic_result is not None:
+            return semantic_result
+
         page = self.playwright_page
         selectors = [
             f'.ant-steps-item:has-text("{target}")',
@@ -3291,6 +4089,37 @@ class BrowserAgentWrapper:
 
     async def _click_button_by_text(self, button_texts: list[str], scope=None) -> bool:
         scope = scope or self.playwright_page
+
+        semantic_result = await self._semantic_click_by_text(button_texts)
+        if semantic_result is not None:
+            return semantic_result
+
+        action_profile = self._get_action_profile(button_texts, detail=True)
+        if action_profile:
+            for selector in action_profile.get('fieldidSelectors', []):
+                locator = scope.locator(selector)
+                btn = await self._first_visible_locator(locator)
+                if btn is None:
+                    continue
+                try:
+                    await self._click_locator_with_fallback(btn)
+                    return True
+                except Exception:
+                    continue
+
+            for text in action_profile.get('buttonTexts', []):
+                if not text:
+                    continue
+                locator = scope.locator(f'button:has-text("{text}")')
+                btn = await self._first_visible_locator(locator)
+                if btn is None:
+                    continue
+                try:
+                    await self._click_locator_with_fallback(btn)
+                    return True
+                except Exception:
+                    continue
+
         for text in button_texts:
             locator = scope.locator(f'button:has-text("{text}")')
             btn = await self._first_visible_locator(locator)
@@ -3302,6 +4131,97 @@ class BrowserAgentWrapper:
             except Exception:
                 continue
         return False
+
+    async def _semantic_click_by_text(self, button_texts: list[str]) -> Optional[bool]:
+        smart_page = self._current_smart_page()
+        if smart_page is None:
+            return None
+
+        if getattr(smart_page, 'mapping', None) is None:
+            synced = await self._try_sync_smart_page()
+            if not synced or getattr(smart_page, 'mapping', None) is None:
+                return None
+
+        for text in button_texts:
+            if not text:
+                continue
+            try:
+                smart_page.explain_action(text)
+            except MappingError:
+                continue
+            decision = await smart_page.click_by_label(text)
+            self._emit_execution_trace(decision)
+            return True
+
+        return None
+
+    async def _semantic_fill_field_value(self, aliases: list[str], value: str) -> Optional[bool]:
+        smart_page = self._current_smart_page()
+        if smart_page is None:
+            return None
+
+        if getattr(smart_page, 'mapping', None) is None:
+            synced = await self._try_sync_smart_page()
+            if not synced or getattr(smart_page, 'mapping', None) is None:
+                return None
+
+        seen: set[str] = set()
+        for alias in aliases:
+            name = str(alias or '').strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            try:
+                smart_page.explain_field(name)
+            except MappingError:
+                continue
+            decision = await smart_page.fill(name, value)
+            self._emit_execution_trace(decision)
+            return True
+
+        return None
+
+    async def _semantic_switch_step_or_tab(self, target: str) -> Optional[bool]:
+        smart_page = self._current_smart_page()
+        if smart_page is None:
+            return None
+
+        if getattr(smart_page, 'mapping', None) is None:
+            synced = await self._try_sync_smart_page()
+            if not synced or getattr(smart_page, 'mapping', None) is None:
+                return None
+
+        try:
+            smart_page.explain_step(target)
+            decision = await smart_page.switch_step(target)
+            self._emit_execution_trace(decision)
+            return True
+        except MappingError:
+            pass
+
+        try:
+            smart_page.explain_tab(target)
+            decision = await smart_page.switch_tab(target)
+            self._emit_execution_trace(decision)
+            return True
+        except MappingError:
+            return None
+        except SmartPageError:
+            return None
+
+    def _emit_execution_trace(self, decision) -> None:
+        if decision is None:
+            return
+        try:
+            print(
+                f"[TRACE] {decision.intent} {decision.label} "
+                f"candidate={decision.candidate_behavior} resolved={decision.resolved_behavior} "
+                f"contract={decision.contract} success={decision.success}"
+            )
+            for step in decision.trace:
+                print(f"        - {step.phase}: {step.message} | {step.data}")
+        except Exception:
+            return
 
     async def _confirm_if_needed(self, scope=None):
         scope = scope or self.playwright_page
@@ -3371,6 +4291,16 @@ class BrowserAgentWrapper:
             }"""
         )
         return [msg for msg in raw_messages if msg]
+
+    async def _capture_debug_screenshot(self, name: str) -> str:
+        page = self.playwright_page
+        safe_name = re.sub(r'[^0-9A-Za-z._-]+', '-', str(name or 'debug')).strip('-') or 'debug'
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_dir = os.path.join(self.project_root, 'artifacts', 'debug')
+        os.makedirs(output_dir, exist_ok=True)
+        output_path = os.path.join(output_dir, f"{safe_name}_{timestamp}.png")
+        await page.screenshot(path=output_path, full_page=True)
+        return output_path
 
     def _extract_data_id_from_text(self, text: str) -> Optional[str]:
         if not text:
@@ -3570,6 +4500,22 @@ class BrowserAgentWrapper:
             return None
 
         for index in range(count):
+            candidate = locator.nth(index)
+            try:
+                if await candidate.is_visible(timeout=1000):
+                    return candidate
+            except Exception:
+                continue
+        return None
+
+    async def _last_visible_locator(self, locator):
+        """返回 locator 中最后一个可见元素。"""
+        try:
+            count = await locator.count()
+        except Exception:
+            return None
+
+        for index in range(count - 1, -1, -1):
             candidate = locator.nth(index)
             try:
                 if await candidate.is_visible(timeout=1000):

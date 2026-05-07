@@ -8,6 +8,8 @@ import random
 from datetime import datetime
 from typing import Dict, Optional
 
+from .smart_page import MappingError
+
 
 class FormAutoFiller:
     """表单自动填充器"""
@@ -32,10 +34,101 @@ class FormAutoFiller:
         ('enableAr', 'value:是'),              # 是否允许报销
     ]
 
-    def __init__(self, page, modal, dropdown_order: Optional[list[tuple[str, str]]] = None):
+    def __init__(
+        self,
+        page,
+        modal,
+        dropdown_order: Optional[list[tuple[str, str]]] = None,
+        smart_page=None,
+    ):
         self.page = page
         self.modal = modal
         self.dropdown_order = dropdown_order or self.DROPDOWN_ORDER
+        self.smart_page = smart_page
+
+    def _current_smart_page(self):
+        return self.smart_page if getattr(self.smart_page, 'mapping', None) is not None else None
+
+    def _emit_execution_trace(self, decision) -> None:
+        if decision is None:
+            return
+        try:
+            print(
+                f"[TRACE] {decision.intent} {decision.label} "
+                f"candidate={decision.candidate_behavior} resolved={decision.resolved_behavior} "
+                f"contract={decision.contract} success={decision.success}"
+            )
+            for step in decision.trace:
+                print(f"        - {step.phase}: {step.message} | {step.data}")
+        except Exception:
+            return
+
+    async def _semantic_activate_section(self, section_name: str) -> Optional[bool]:
+        smart_page = self._current_smart_page()
+        if smart_page is None or not section_name:
+            return None
+
+        try:
+            smart_page.explain_step(section_name)
+            decision = await smart_page.switch_step(section_name)
+            self._emit_execution_trace(decision)
+            return True
+        except MappingError:
+            pass
+
+        try:
+            smart_page.explain_tab(section_name)
+            decision = await smart_page.switch_tab(section_name)
+            self._emit_execution_trace(decision)
+            return True
+        except MappingError:
+            return None
+
+    async def _semantic_fill_field(self, fieldid: str, value: object) -> Optional[bool]:
+        smart_page = self._current_smart_page()
+        if smart_page is None:
+            return None
+
+        try:
+            smart_page.explain_field(fieldid)
+        except MappingError:
+            return None
+
+        decision = await smart_page.fill(fieldid, value)
+        self._emit_execution_trace(decision)
+        return True
+
+    async def _semantic_click_action(
+        self,
+        button_name: str,
+        *,
+        button_div_code: Optional[str] = None,
+    ) -> Optional[bool]:
+        smart_page = self._current_smart_page()
+        if smart_page is None:
+            return None
+
+        candidates = [button_div_code, button_name]
+        seen: set[str] = set()
+        for candidate in candidates:
+            name = str(candidate or '').strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            try:
+                smart_page.explain_action(name)
+            except MappingError:
+                continue
+            decision = await smart_page.click_by_label(name)
+            self._emit_execution_trace(decision)
+            return True
+
+        try:
+            decision = await smart_page.click_footer_action(button_name)
+            self._emit_execution_trace(decision)
+            return True
+        except Exception:
+            return None
 
     async def force_click(self, locator):
         """强制点击（绕过遮挡）"""
@@ -63,6 +156,10 @@ class FormAutoFiller:
         """切换到指定页签/分区。"""
         if not section_name:
             return True
+
+        semantic_result = await self._semantic_activate_section(section_name)
+        if semantic_result is not None:
+            return semantic_result
 
         candidates = [
             self.page.get_by_text(section_name, exact=True),
@@ -96,6 +193,11 @@ class FormAutoFiller:
 
         await self.wait_for_loading_done()
         await self.dismiss_messages()
+
+        semantic_result = await self._semantic_fill_field(fieldid, value)
+        if semantic_result is not None:
+            return semantic_result
+
         self.modal = self.page.locator('.yy-modal-holder[id^="modalNew"]:visible, .yy-modal-holder:visible').first
 
         locators = [
@@ -890,6 +992,13 @@ class FormAutoFiller:
     async def save(self, button_name: str = '保存', button_div_code: Optional[str] = None) -> bool:
         """点击保存按钮"""
         await self.dismiss_messages()
+
+        semantic_result = await self._semantic_click_action(
+            button_name,
+            button_div_code=button_div_code,
+        )
+        if semantic_result is not None:
+            return semantic_result
 
         save_btn = self.modal.locator(f'button:has-text("{button_name}")').first
         if button_div_code:

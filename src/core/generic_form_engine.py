@@ -11,7 +11,7 @@ from .form_blueprint import FormBlueprint, FormField
 class GenericFormEngine:
     """基于配置和页面模板驱动的通用表单引擎。"""
 
-    def __init__(self, page, modal, blueprint: FormBlueprint):
+    def __init__(self, page, modal, blueprint: FormBlueprint, *, smart_page=None):
         self.page = page
         self.modal = modal
         self.blueprint = blueprint
@@ -19,6 +19,7 @@ class GenericFormEngine:
             page,
             modal,
             dropdown_order=self._build_dropdown_order(),
+            smart_page=smart_page,
         )
 
     async def fill_and_save(self, values: Optional[dict[str, object]] = None) -> dict:

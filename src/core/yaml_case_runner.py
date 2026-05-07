@@ -233,52 +233,7 @@ class YamlCaseRunner:
                     )
 
     async def _switch_step_bar(self, target: str) -> bool:
-        page = self.agent.playwright_page
-        selectors = [
-            f'.ant-steps-item:has-text("{target}")',
-            f'.wui-steps-item:has-text("{target}")',
-            f'[class*="step"]:has-text("{target}")',
-            f'[class*="tab"]:has-text("{target}")',
-            f'[role="tab"]:has-text("{target}")',
-        ]
-
-        for selector in selectors:
-            locator = await self.agent._first_visible_locator(page.locator(selector))
-            if locator is None:
-                continue
-            try:
-                await self.agent._click_locator_with_fallback(locator)
-                await page.wait_for_timeout(1500)
-                if await self._step_bar_target_is_active(target):
-                    return True
-                return True
-            except Exception:
-                continue
-
-        locator = await self.agent._first_visible_locator(page.get_by_text(target, exact=True))
-        if locator is None:
-            return False
-
-        await self.agent._click_locator_with_fallback(locator)
-        await page.wait_for_timeout(1500)
-        return True
-
-    async def _step_bar_target_is_active(self, target: str) -> bool:
-        page = self.agent.playwright_page
-        active_selectors = [
-            f'.ant-steps-item-active:has-text("{target}")',
-            f'[class*="step"][class*="active"]:has-text("{target}")',
-            f'[aria-current="step"]:has-text("{target}")',
-            f'[aria-selected="true"]:has-text("{target}")',
-        ]
-        for selector in active_selectors:
-            locator = page.locator(selector).first
-            try:
-                if await locator.is_visible(timeout=500):
-                    return True
-            except Exception:
-                continue
-        return False
+        return await self.agent._switch_step_bar(target)
 
     async def _select_rows_for_plan(self, plan: SelectionPlan) -> list[str]:
         if plan.requested <= 0:
